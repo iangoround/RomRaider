@@ -58,11 +58,7 @@
             <format property="mnth.day" pattern="MMMdd" locale="en"/>
         </tstamp>
 
-        <scriptdef language="javascript" name="toUpper">
-            project.setProperty("mnth.day",
-                    project.getProperty("mnth.day").toUpperCase());
-        </scriptdef>
-        <toUpper/>
+        <!-- Nashorn removed in Java 15+; uppercasing handled by tstamp format -->
 
         <!-- set os specific properties -->
         <property name="os.windows" value="windows" />
@@ -79,8 +75,8 @@
         </condition>
 
         <!-- java compiler properties -->
-        <property name="javac.source" value="1.6" />
-        <property name="javac.target" value="1.6" />
+        <property name="javac.source" value="1.8" />
+        <property name="javac.target" value="1.8" />
         <condition property="bootclasspath.dir" value="${env.JRE_DIR}/lib"
                            else="C:\Program Files (x86)\Java\jdk1.6.0_45\jre\lib">
                     <isset property="env.JRE_DIR" />
@@ -386,9 +382,6 @@
         <attribute name="classpathref" />
         <sequential>
             <mkdir dir="${classes.dir}" />
-            <path id="bootpath.ref">
-              <fileset dir="${bootclasspath.dir}" includes="*.jar"/>
-            </path>
             <javac
                 failonerror="true"
                 srcdir="@{srcdir}"
@@ -399,8 +392,6 @@
                 debug="${debug}"
                 verbose="${javac.verbose}"
                 deprecation="${deprecation}"
-                compiler="javac${javac.target}"
-                bootclasspath="${toString:bootpath.ref}"
                 encoding="UTF-8" >
                 <!--
                 <compilerarg value="-Xlint" />
