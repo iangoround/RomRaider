@@ -44,20 +44,15 @@ import com.romraider.logger.external.core.ExternalDataSource;
  * AEM X-Series UEGO Wideband CAN bus plugin.
  *
  * Reads AEMnet CAN bus messages (CAN ID 0x000A0000) from an AEM wideband
- * controller via a J2534 pass-through device (e.g. Tactrix OpenPort 2.0)
+ * controller via a J2534 pass-through device (Tactrix OpenPort 2.0)
  * connected to the vehicle CAN bus.
  *
- * Data reported per AEMnet CAN protocol spec:
- *   - Lambda (16-bit, 0.0001 Lambda/bit, range 0-6.5535)
- *   - AFR (16-bit, 0.001465 AFR/bit, range 0-96.0088)
- *   - System Volts (8-bit, 0.1 V/bit)
- *   - Heater Volts (8-bit, 0.1 V/bit)
- *   - Sensor State (8-bit, 0=Reset..20=Error)
- *   - Sensor State Flags (8-bit bitmask)
+ * Default J2534 library: op20pt32 (Windows Tactrix OpenPort 2.0)
+ * Override via plugin property: datasource.j2534library=your_library_name
  */
 public final class AemCanDataSource implements ExternalDataSource {
 
-    private static final String DEFAULT_LIB = "libop20pt32";
+    private static final String DEFAULT_LIB = "op20pt32";
 
     private AemCanDataItem dataItem;
     private AemCanRunner runner;
