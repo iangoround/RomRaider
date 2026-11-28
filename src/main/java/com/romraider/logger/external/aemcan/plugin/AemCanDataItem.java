@@ -27,83 +27,94 @@ import com.romraider.logger.external.core.ExternalDataItem;
 import com.romraider.logger.external.core.ExternalSensorConversions;
 
 /**
- * Data item for AEM X-Series UEGO wideband sensor over CAN.
+ * One loggable channel of an AEM X-Series UEGO wideband on AEMnet.
  *
- * Holds the Lambda value (primary reading from AEMnet CAN message)
- * and provides sensor state information.
+ * A single instance represents one channel; AemCanDataSource creates one
+ * instance per channel at construction time so that the Logger can discover
+ * them before a connection is made.
  */
 public final class AemCanDataItem implements ExternalDataItem, DataListener {
+
+    public enum Channel {
+        LAMBDA       ("AEM UEGO Wideband [CAN]",   "AEM X-Series UEGO lambda (CAN bus)"),
+        OXYGEN       ("AEM UEGO Oxygen [CAN]",     "AEM X-Series UEGO oxygen percentage (CAN bus)"),
+        SYSTEM_VOLTS ("AEM UEGO System Volts [CAN]", "AEM X-Series UEGO supply voltage (CAN bus)"),
+        HEATER_VOLTS ("AEM UEGO Heater Volts [CAN]", "AEM X-Series UEGO heater voltage (CAN bus)"),
+        SENSOR_STATE ("AEM UEGO Sensor State [CAN]", "AEM X-Series UEGO sensor state code (CAN bus)"),
+        STATE_FLAGS  ("AEM UEGO State Flags [CAN]",  "AEM X-Series UEGO state/validity bitmask (CAN bus)");
+
+        private final String name;
+        private final String description;
+
+        Channel(String name, String description) {
+            this.name = name;
+            this.description = description;
+        }
+
+        public String getName() { return name; }
+
+        public String getDescription() { return description; }
+    }
+
+    private final Channel channel;
     private EcuDataConvertor[] convertors;
-    private double data;
+    private double lambda;
+    private double oxygen;
     private double systemVolts;
     private double heaterVolts;
-    private int sensorState;
-    private int sensorStateFlags;
+    private double sensorState;
+    private double stateFlags;
 
-    public AemCanDataItem(ExternalSensorConversions... convertorList) {
-        super();
-        convertors = new EcuDataConvertor[convertorList.length];
-        convertors = loadConvertors(this, convertors, convertorList);
+    public AemCanDataItem(Channel channel, ExternalSensorConversions... convertorList) {
+        this.channel = channel;
+        convertors = loadConvertors(this,
+                new EcuDataConvertor[convertorList.length], convertorList);
     }
 
     public String getName() {
-        return "AEM UEGO Wideband [CAN]";
+        return channel.getName();
     }
 
     public String getDescription() {
-        return "AEM X-Series UEGO Wideband data (CAN bus)";
+        return channel.getDescription();
     }
 
     public double getData() {
-        return data;
+        switch (channel) {
+            case LAMBDA:       return lambda;
+            case OXYGEN:       return oxygen;
+            case SYSTEM_VOLTS: return systemVolts;
+            case HEATER_VOLTS: return heaterVolts;
+            case SENSOR_STATE: return sensorState;
+            case STATE_FLAGS:  return stateFlags;
+            default:           return 0.0;
+        }
     }
 
     public void setData(double data) {
-        this.data = data;
+        switch (channel) {
+            case LAMBDA:       lambda = data;       break;
+            case OXYGEN:       oxygen = data;       break;
+            case SYSTEM_VOLTS: systemVolts = data;  break;
+            case HEATER_VOLTS: heaterVolts = data;  break;
+            case SENSOR_STATE: sensorState = data;  break;
+            case STATE_FLAGS:  stateFlags = data;   break;
+            default:                               break;
+        }
     }
 
     public EcuDataConvertor[] getConvertors() {
         return convertors;
     }
 
-    /**
-     * Update from a parsed CAN message.
-     */
-    public void setCanData(double lambda, double afr,
-                           double sysVolts, double heaterVolts,
-                           int sensorState, int sensorStateFlags) {
-        this.data = lambda;
+    /** Update every channel from one decoded AEMnet frame. */
+    public void setCanData(double lambda, double oxygen, double sysVolts,
+                           double heaterVolts, int sensorState, int stateFlags) {
+        this.lambda = lambda;
+        this.oxygen = oxygen;
         this.systemVolts = sysVolts;
         this.heaterVolts = heaterVolts;
         this.sensorState = sensorState;
-        this.sensorStateFlags = sensorStateFlags;
-    }
-
-    /**
-     * @return System supply voltage in volts (0-25.5V)
-     */
-    public double getSystemVolts() {
-        return systemVolts;
-    }
-
-    /**
-     * @return Heater drive voltage in volts (0-25.5V)
-     */
-    public double getHeaterVolts() {
-        return heaterVolts;
-    }
-
-    /**
-     * @return Sensor state code (0=Reset, 1=Warm Up, 6=Run, 20=Error, etc.)
-     */
-    public int getSensorState() {
-        return sensorState;
-    }
-
-    /**
-     * @return Sensor state flags bitmask
-     */
-    public int getSensorStateFlags() {
-        return sensorStateFlags;
+        this.stateFlags = stateFlags;
     }
 }

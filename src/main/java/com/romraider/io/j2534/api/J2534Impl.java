@@ -1116,40 +1116,24 @@ public final class J2534Impl implements J2534 {
     }
 
     private boolean isResponse(PASSTHRU_MSG msg) {
-        if (msg.timestamp.intValue() != 0) {
-            switch (RxStatus.get(msg.rxStatus.intValue())) {
-                case RX_INDICATION:
-                    return true;
+        // An empty read leaves dataSize at zero; any positive size is a frame.
+        if (msg.dataSize.intValue() <= 0) return false;
 
-                case TX_LOOPBACK:
-                    return loopback;
+        // CAN_29BIT_ID is a modifier bit, not a message type. A 29-bit CAN
+        // frame is normally reported as RX_INDICATION | CAN_29BIT_ID, so
+        // strip the modifier before classifying the status.
+        int rxStatus = msg.rxStatus.intValue()
+                & ~RxStatus.CAN_29BIT_ID.getValue();
+        switch (RxStatus.get(rxStatus)) {
+            case RX_INDICATION:
+                return true;
 
-                case START_OF_MESSAGE:
-                    return false;
+            case TX_LOOPBACK:
+                return loopback;
 
-                case RX_BREAK:
-                    return false;
-
-                case TX_INDICATION:
-                    return false;
-
-                case TX_DONE_LOOPBACK:
-                    return false;
-
-                case ISO15765_PADDING_ERROR:
-                    return false;
-
-                case ISO15765_ADDR_TYPE:
-                    return false;
-
-                case CAN_29BIT_ID:
-                    return false;
-
-                case UNDEFINED:
-                    return false;
-            }
+            default:
+                return false;
         }
-        return false;
     }
 
     private PASSTHRU_MSG doReadMsg(int channelId, long timeout) {
