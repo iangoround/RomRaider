@@ -21,9 +21,11 @@ package com.romraider.logger.external.aemcan.io;
 
 import java.util.List;
 
+import com.romraider.io.j2534.api.ConfigItem;
 import com.romraider.io.j2534.api.J2534;
 import com.romraider.io.j2534.api.J2534Exception;
 import com.romraider.io.j2534.api.J2534Impl;
+import com.romraider.io.j2534.api.J2534Impl.Config;
 import com.romraider.io.j2534.api.J2534Impl.Protocol;
 import com.romraider.io.j2534.api.J2534Impl.TxFlags;
 import com.romraider.io.j2534.api.Version;
@@ -33,86 +35,50 @@ import org.apache.log4j.Logger;
 import static org.apache.log4j.Logger.getLogger;
 
 /**
- * AEMnet reader for AEM X-Series UEGO widebands (30-03XX) via J2534.
+ * AEM 30-0334 X-Series UEGO wideband OBD poller via J2534.
  *
- * AEMnet specification (AEMnet CAN bus protocol document, and the 30-0300
- * owner's manual):
- *   29-bit identifiers, 500 kbit/s, 8 data bytes, big-endian multi-byte data.
- *   X-Series UEGO broadcasts every 10 ms (100 Hz) on IDs 0x00000180-0x0000018F.
+ * The gauge emulates an OBD ECU (default ECU #6): request CAN ID 0x7E6,
+ * response CAN ID 0x7EE, PID 0x24 (O2 sensor 1, wide range). The reply is an
+ * ISO-TP single frame:
  *
- *   bytes 0-1  Lambda, unsigned 16-bit, 0.0001 Lambda/bit
- *   bytes 2-3  Oxygen, signed 16-bit, 0.001 %/bit
- *   byte  4    System volts, unsigned 8-bit, 0.1 V/bit
- *   byte  5    Heater volts, unsigned 8-bit, 0.1 V/bit
- *   byte  6    bit 7 = Lambda data valid (other bits identify the sensor)
- *   byte  7    bits 0-4 = sensor state, bit 6 = sensor fault, bit 7 = fatal
+ *   [4-byte CAN ID][PCI] 41 24 <A> <B> <C> <D>
  *
- * J2534 PASSTHRU_MSG carries the 29-bit CAN ID in the first four bytes of its
- * data array, followed by the eight payload bytes. RomRaider's J2534Impl
- * readMsg() returns exactly those bytes - there is no 16-byte C-struct header.
+ * Lambda = ((A << 8) | B) / 32768 (verified against the gauge display).
+ * C/D are the PID's oxygen voltage field and read 0 on this gauge.
+ *
+ * This is the same path ECU-Link validated with the Tactrix OpenPort 2.0.
+ * The AEMnet broadcast path (29-bit IDs 0x180-0x18F) is not used: the gauge's
+ * AEMnet pair is not wired to the vehicle CAN bus.
+ *
+ * Note on device sharing: this runner opens its own J2534 device/channel. If
+ * RomRaider's SSM connection already holds the OpenPort and the driver refuses
+ * a second channel, PassThruConnect fails; the error is logged. In that case
+ * log the AEM without the ECU connection, or use the ECU-side bridge channels.
  */
 public final class AemCanRunner implements Stoppable {
     private static final Logger LOGGER = getLogger(AemCanRunner.class);
 
-    // AEM X-Series UEGO broadcast ID range (29-bit AEMnet)
-    private static final int AEM_CAN_ID_MIN = 0x00000180;
-    private static final int AEM_CAN_ID_MAX = 0x0000018F;
-
-    // CAN ID mask/pattern for 0x00000180..0x0000018F (first four data bytes)
-    private static final byte[] CAN_ID_MASK = {
-            (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xF0
-    };
-    private static final byte[] CAN_ID_MATCH = {
-            (byte) 0x00, (byte) 0x00, (byte) 0x01, (byte) 0x80
-    };
-
-    // SNIFF_MODE | CAN_ID_BOTH - passive 29-bit listening on OpenPort 2.0
-    private static final int CONNECT_FLAGS = 0x10000800;
+    // OBD addressing for the AEM gauge (default ECU #6)
+    private static final int ECU_NUMBER = 6;
+    private static final int REQUEST_ID = 0x7E0 + ECU_NUMBER;       // 0x7E6
+    private static final int RESPONSE_ID = REQUEST_ID + 8;          // 0x7EE
+    private static final int OBD_MODE = 0x01;
+    private static final int OBD_PID = 0x24;
 
     private static final int CAN_BAUD = 500000;
+    private static final long WRITE_TIMEOUT_MS = 2000L;
     private static final long READ_TIMEOUT_MS = 100L;
+    private static final long POLL_PERIOD_MS = 100L;
 
-    // PASSTHRU_MSG CAN layout: 4-byte ID + 8-byte payload
     private static final int CAN_ID_LEN = 4;
-    private static final int AEM_MSG_LEN = 8;
-    private static final int FRAME_LEN = CAN_ID_LEN + AEM_MSG_LEN;
+    private static final double LAMBDA_SCALE = 1.0 / 32768.0;
+    private static final double LAMBDA_MIN = 0.40;
+    private static final double LAMBDA_MAX = 2.00;
 
-    // Sensor state codes (low 5 bits of byte 7)
-    private static final int STATE_RESET     = 0;
-    private static final int STATE_WARM_UP   = 1;
-    private static final int STATE_STABILIZE = 2;
-    private static final int STATE_READ_PUMP = 3;
-    private static final int STATE_EQUALIZE  = 4;
-    private static final int STATE_READ_RCAL = 5;
-    private static final int STATE_RUN       = 6;
-    private static final int STATE_OVERHEAT  = 7;
-    private static final int STATE_OVERCOOL  = 8;
-    private static final int STATE_HEATER_SHORT = 9;
-    private static final int STATE_HEATER_OPEN   = 10;
-    private static final int STATE_START_FAC     = 11;
-    private static final int STATE_FAC           = 12;
-    private static final int STATE_DETECT_SENSOR = 13;
-    private static final int STATE_READ_JUNCT    = 14;
-    private static final int STATE_EVAP_STARTUP  = 15;
-    private static final int STATE_SENSOR_TYPE   = 16;
-    private static final int STATE_PREPARE_RUN   = 17;
-    private static final int STATE_SENSOR_SAVE   = 18;
-    private static final int STATE_NEED_FAC      = 19;
-    private static final int STATE_ERROR         = 20;
-
-    // Byte 6 status flags
-    private static final int FLAG_BOSCH_LSU42  = (1 << 0);
-    private static final int FLAG_BOSCH_LSU49  = (1 << 1);
-    private static final int FLAG_NTK_LH       = (1 << 2);
-    private static final int FLAG_NTK_LHA      = (1 << 3);
-    private static final int FLAG_HEATER_PID   = (1 << 4);
-    private static final int FLAG_FREE_AIR_CAL = (1 << 5);
-    private static final int FLAG_FAC_REQUIRED = (1 << 6);
-    private static final int FLAG_DATA_VALID   = (1 << 7);
-
-    // Byte 7 high bits
-    private static final int BIT_SENSOR_FAULT = (1 << 6);
-    private static final int BIT_FATAL_ERROR  = (1 << 7);
+    // Sensor state published to the data items: OBD only tells us valid/invalid.
+    private static final int STATE_RUN = 6;
+    private static final int STATE_INVALID = 0;
+    private static final int FLAG_DATA_VALID = 0x80;
 
     private J2534 api;
     private final List<AemCanDataItem> dataItems;
@@ -133,7 +99,7 @@ public final class AemCanRunner implements Stoppable {
     @Override
     public void run() {
         try {
-            api = new J2534Impl(Protocol.CAN, libraryName);
+            api = new J2534Impl(Protocol.ISO15765, libraryName);
 
             deviceId = api.open();
             if (deviceId < 0) {
@@ -146,68 +112,62 @@ public final class AemCanRunner implements Stoppable {
             LOGGER.info("J2534 Version - Firmware: " + ver.firmware +
                     ", DLL: " + ver.dll + ", API: " + ver.api);
 
-            channelId = api.connect(deviceId, CONNECT_FLAGS, CAN_BAUD);
+            channelId = api.connect(deviceId, 0, CAN_BAUD);
             if (channelId < 0) {
-                LOGGER.error("Failed to connect CAN channel");
+                LOGGER.error("Failed to connect ISO15765 channel");
                 api.close(deviceId);
                 deviceId = -1;
                 return;
             }
-            LOGGER.info("CAN channel connected (ID: " + channelId +
-                    ", baud: " + CAN_BAUD + ", flags: 0x" +
-                    Integer.toHexString(CONNECT_FLAGS) + ")");
+            LOGGER.info("ISO15765 channel connected (ID: " + channelId +
+                    ", baud: " + CAN_BAUD + ")");
 
-            double vBatt = api.getVbattery(deviceId);
-            LOGGER.info("Vehicle battery voltage: " + vBatt + "V");
+            api.setConfig(channelId,
+                    new ConfigItem(Config.LOOPBACK.getValue(), 0),
+                    new ConfigItem(Config.ISO15765_BS.getValue(), 0),
+                    new ConfigItem(Config.ISO15765_STMIN.getValue(), 0));
 
-            filterId = api.startPassMsgFilter(
-                    channelId, CAN_ID_MASK, CAN_ID_MATCH, TxFlags.NO_FLAGS);
+            final byte[] mask = {
+                    (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF
+            };
+            final byte[] pattern = canIdBytes(RESPONSE_ID);
+            final byte[] flowControl = canIdBytes(REQUEST_ID);
+
+            filterId = api.startFlowCntrlFilter(
+                    channelId, mask, pattern, flowControl,
+                    TxFlags.ISO15765_FRAME_PAD);
             if (filterId < 0) {
-                LOGGER.error("Failed to set CAN pass filter");
+                LOGGER.error("Failed to set ISO15765 flow-control filter");
                 api.disconnect(channelId);
                 channelId = -1;
                 api.close(deviceId);
                 deviceId = -1;
                 return;
             }
-            LOGGER.info("AEMnet pass filter set for IDs 0x" +
-                    Integer.toHexString(AEM_CAN_ID_MIN) + " - 0x" +
-                    Integer.toHexString(AEM_CAN_ID_MAX) +
-                    " (filter ID: " + filterId + ")");
+            LOGGER.info(String.format(
+                    "OBD wideband poll configured: request 0x%03X, response 0x%03X, PID 0x%02X (filter %d)",
+                    REQUEST_ID, RESPONSE_ID, OBD_PID, filterId));
 
-            LOGGER.info("Starting AEMnet CAN polling loop");
             int consecutiveTimeouts = 0;
-
             while (!stop) {
-                byte[] response;
-                try {
-                    response = api.readMsg(channelId, 1, READ_TIMEOUT_MS);
-                } catch (J2534Exception e) {
-                    if (isTimeout(e)) {
-                        // AEM broadcasts at 100 Hz; brief gaps are normal.
-                        consecutiveTimeouts++;
-                        if (consecutiveTimeouts == 1 || consecutiveTimeouts % 20 == 0) {
-                            LOGGER.debug("No AEMnet messages for " +
-                                    consecutiveTimeouts + " polls");
-                        }
-                    } else {
-                        LOGGER.warn("J2534 read error: " + e.getMessage());
-                    }
-                    continue;
-                } catch (Throwable t) {
-                    LOGGER.error("Error reading CAN message", t);
-                    continue;
-                }
-
-                if (response == null || response.length == 0) {
+                pollOnce();
+                if (lastReply) {
+                    consecutiveTimeouts = 0;
+                } else {
                     consecutiveTimeouts++;
-                    continue;
+                    if (consecutiveTimeouts == 1 || consecutiveTimeouts % 20 == 0) {
+                        LOGGER.debug("No AEM OBD reply for " + consecutiveTimeouts + " polls");
+                    }
                 }
-                consecutiveTimeouts = 0;
-                parseAemMessage(response);
+                try {
+                    Thread.sleep(POLL_PERIOD_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
 
-            LOGGER.info("AEMnet CAN polling loop stopped");
+            LOGGER.info("AEM OBD polling loop stopped");
 
         } catch (J2534Exception e) {
             LOGGER.error("J2534 initialization error: " + e.getMessage(), e);
@@ -218,108 +178,114 @@ public final class AemCanRunner implements Stoppable {
         }
     }
 
+    private boolean lastReply;
+
+    private void pollOnce() {
+        lastReply = false;
+
+        final byte[] request = new byte[CAN_ID_LEN + 2];
+        System.arraycopy(canIdBytes(REQUEST_ID), 0, request, 0, CAN_ID_LEN);
+        request[CAN_ID_LEN] = (byte) OBD_MODE;
+        request[CAN_ID_LEN + 1] = (byte) OBD_PID;
+
+        try {
+            api.writeMsg(channelId, request, WRITE_TIMEOUT_MS,
+                    TxFlags.ISO15765_FRAME_PAD);
+        } catch (J2534Exception e) {
+            LOGGER.warn("OBD request write failed: " + e.getMessage());
+            return;
+        }
+
+        final byte[] response;
+        try {
+            response = api.readMsg(channelId, 1, READ_TIMEOUT_MS);
+        } catch (J2534Exception e) {
+            if (isTimeout(e)) {
+                return;
+            }
+            LOGGER.warn("J2534 read error: " + e.getMessage());
+            return;
+        } catch (Throwable t) {
+            LOGGER.error("Error reading CAN message", t);
+            return;
+        }
+
+        if (response == null || response.length == 0) {
+            return;
+        }
+        lastReply = parseObdReply(response);
+    }
+
     private static boolean isTimeout(J2534Exception e) {
         String message = e.getMessage();
         return message != null && message.contains("timeout");
     }
 
     /**
-     * Decode one PASSTHRU_MSG: four big-endian CAN ID bytes followed by the
-     * eight AEMnet data bytes. Frames outside the X-Series UEGO ID range are
-     * ignored, which also guards against mis-parsing unrelated CAN traffic.
+     * Decode one ISO1574 reply. The OpenPort 2.0 prepends the 4-byte CAN ID to
+     * the payload; both the header-present and header-absent layouts are
+     * accepted so the parser is not tied to one DLL behaviour.
      */
-    private void parseAemMessage(byte[] msg) {
-        if (msg == null || msg.length < FRAME_LEN) {
-            LOGGER.trace("AEMnet frame too short: " +
-                    (msg != null ? msg.length : 0) + " bytes");
-            return;
+    private boolean parseObdReply(byte[] msg) {
+        int offset = 0;
+        if (msg.length >= CAN_ID_LEN + 2) {
+            int canId = ((msg[0] & 0xFF) << 24) | ((msg[1] & 0xFF) << 16) |
+                        ((msg[2] & 0xFF) << 8) | (msg[3] & 0xFF);
+            if (canId == RESPONSE_ID) {
+                offset = CAN_ID_LEN;
+            }
         }
 
-        int canId = ((msg[0] & 0xFF) << 24) | ((msg[1] & 0xFF) << 16) |
-                    ((msg[2] & 0xFF) << 8) | (msg[3] & 0xFF);
-        if (canId < AEM_CAN_ID_MIN || canId > AEM_CAN_ID_MAX) {
-            LOGGER.trace("Ignoring non-AEM CAN frame 0x" +
-                    Integer.toHexString(canId));
-            return;
+        // Locate the positive response "41 <pid>" (a PCI byte may precede it).
+        int index = -1;
+        for (int i = offset; i + 3 < msg.length && i < offset + 3; i++) {
+            if ((msg[i] & 0xFF) == 0x41 && (msg[i + 1] & 0xFF) == OBD_PID) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0 || index + 3 >= msg.length) {
+            if (LOGGER.isTraceEnabled()) {
+                LOGGER.trace("Ignoring non-AEM OBD reply: " + toHex(msg));
+            }
+            return false;
         }
 
-        final int i = CAN_ID_LEN;
-
-        // Bytes 0-1: Lambda, unsigned 16-bit, big-endian, 0.0001/bit
-        int lambdaRaw = ((msg[i] & 0xFF) << 8) | (msg[i + 1] & 0xFF);
-        double lambda = lambdaRaw * 0.0001;
-
-        // Bytes 2-3: Oxygen, signed 16-bit, big-endian, 0.001 %/bit
-        int oxygenRaw = (short) (((msg[i + 2] & 0xFF) << 8) |
-                                 (msg[i + 3] & 0xFF));
-        double oxygen = oxygenRaw * 0.001;
-
-        // Bytes 4-5: system / heater voltage, 0.1 V/bit
-        double systemVolts = (msg[i + 4] & 0xFF) * 0.1;
-        double heaterVolts = (msg[i + 5] & 0xFF) * 0.1;
-
-        int flags = msg[i + 6] & 0xFF;
-        int stateByte = msg[i + 7] & 0xFF;
-        int state = stateByte & 0x1F;
-        boolean sensorFault = (stateByte & BIT_SENSOR_FAULT) != 0;
-        boolean fatalError = (stateByte & BIT_FATAL_ERROR) != 0;
+        final int raw = ((msg[index + 2] & 0xFF) << 8) | (msg[index + 3] & 0xFF);
+        final double lambda = raw * LAMBDA_SCALE;
+        final boolean valid = lambda >= LAMBDA_MIN && lambda <= LAMBDA_MAX;
 
         for (AemCanDataItem item : dataItems) {
-            item.setCanData(lambda, oxygen, systemVolts, heaterVolts,
-                    state, flags);
+            item.setCanData(
+                    valid ? lambda : 0.0,
+                    0.0,                       // oxygen voltage field (unused)
+                    0.0,                       // system volts (AEMnet only)
+                    0.0,                       // heater volts (AEMnet only)
+                    valid ? STATE_RUN : STATE_INVALID,
+                    valid ? FLAG_DATA_VALID : 0);
         }
 
         if (LOGGER.isTraceEnabled()) {
             LOGGER.trace(String.format(
-                    "AEMnet 0x%06X: %s [%s%s%s] lambda=%.4f O2=%.3f%% " +
-                    "sysV=%.1f heatV=%.1f",
-                    canId, getStateName(state), getFlagsDescription(flags),
-                    sensorFault ? " SensorFault" : "",
-                    fatalError ? " FatalError" : "",
-                    lambda, oxygen, systemVolts, heaterVolts));
+                    "AEM OBD raw=0x%04X lambda=%.4f%s",
+                    raw, lambda, valid ? "" : " (out of range)"));
         }
+        return valid;
     }
 
-    /** Human-readable name for the 5-bit sensor state code. */
-    static String getStateName(int state) {
-        switch (state) {
-            case STATE_RESET:         return "Reset";
-            case STATE_WARM_UP:       return "Warm Up";
-            case STATE_STABILIZE:     return "Stabilize";
-            case STATE_READ_PUMP:     return "Read Nernst Pump";
-            case STATE_EQUALIZE:      return "Equalize";
-            case STATE_READ_RCAL:     return "Read Rcal";
-            case STATE_RUN:           return "Run";
-            case STATE_OVERHEAT:      return "Overheat";
-            case STATE_OVERCOOL:      return "Overcool";
-            case STATE_HEATER_SHORT:  return "Heater Short";
-            case STATE_HEATER_OPEN:   return "Heater Open";
-            case STATE_START_FAC:     return "Start FAC";
-            case STATE_FAC:           return "FAC";
-            case STATE_DETECT_SENSOR: return "Detect Sensor";
-            case STATE_READ_JUNCT:    return "Read Junction Temp";
-            case STATE_EVAP_STARTUP:  return "Evap Startup";
-            case STATE_SENSOR_TYPE:   return "Sensor Type";
-            case STATE_PREPARE_RUN:   return "Prepare to Run";
-            case STATE_SENSOR_SAVE:   return "Sensor Save";
-            case STATE_NEED_FAC:      return "Need FAC";
-            case STATE_ERROR:         return "Error";
-            default:                  return "Unknown(" + state + ")";
-        }
+    private static byte[] canIdBytes(int canId) {
+        return new byte[] {
+                (byte) (canId >>> 24), (byte) (canId >>> 16),
+                (byte) (canId >>> 8), (byte) canId
+        };
     }
 
-    /** Human-readable description of the AEMnet status bitmask. */
-    static String getFlagsDescription(int flags) {
+    private static String toHex(byte[] data) {
         StringBuilder sb = new StringBuilder();
-        if ((flags & FLAG_DATA_VALID) != 0)   sb.append("DataValid ");
-        if ((flags & FLAG_FAC_REQUIRED) != 0) sb.append("FACRequired ");
-        if ((flags & FLAG_FREE_AIR_CAL) != 0) sb.append("FreeAirCal ");
-        if ((flags & FLAG_HEATER_PID) != 0)   sb.append("HeaterPID ");
-        if ((flags & FLAG_NTK_LHA) != 0)      sb.append("NTK-LHA ");
-        if ((flags & FLAG_NTK_LH) != 0)       sb.append("NTK-L#H# ");
-        if ((flags & FLAG_BOSCH_LSU49) != 0)  sb.append("Bosch-LSU4.9 ");
-        if ((flags & FLAG_BOSCH_LSU42) != 0)  sb.append("Bosch-LSU4.2 ");
-        return sb.length() > 0 ? sb.toString().trim() : "None";
+        for (byte b : data) {
+            sb.append(String.format("%02X ", b & 0xFF));
+        }
+        return sb.toString().trim();
     }
 
     @Override
@@ -333,20 +299,20 @@ public final class AemCanRunner implements Stoppable {
         try {
             if (filterId >= 0 && channelId >= 0) {
                 api.stopMsgFilter(channelId, filterId);
-                LOGGER.debug("CAN filter stopped");
+                LOGGER.debug("ISO15765 filter stopped");
             }
         } catch (Throwable t) {
-            LOGGER.warn("Error stopping CAN filter", t);
+            LOGGER.warn("Error stopping ISO15765 filter", t);
         }
 
         try {
             if (channelId >= 0) {
                 api.clearBuffers(channelId);
                 api.disconnect(channelId);
-                LOGGER.debug("CAN channel disconnected");
+                LOGGER.debug("ISO15765 channel disconnected");
             }
         } catch (Throwable t) {
-            LOGGER.warn("Error disconnecting CAN channel", t);
+            LOGGER.warn("Error disconnecting ISO15765 channel", t);
         }
 
         try {

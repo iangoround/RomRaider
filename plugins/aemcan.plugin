@@ -1,5 +1,1 @@
 datasource.class=com.romraider.logger.external.aemcan.plugin.AemCanDataSource
-datasource.pollmode=false
-# Optional: override the J2534 library selected from the Windows registry.
-# Use the DLL name (with or without .dll) or a full path.
-# datasource.j2534library=op20pt32

@@ -50,11 +50,13 @@ import com.romraider.logger.external.core.ExternalDataItem;
 import com.romraider.logger.external.core.ExternalDataSource;
 
 /**
- * AEM X-Series UEGO Wideband AEMnet (CAN / J2534) data source.
+ * AEM 30-0334 X-Series UEGO wideband OBD (ISO15765) data source.
  *
- * On Windows the J2534 library is discovered from the PassThruSupport.04.04
- * registry via {@link J2534LibraryLocator}. It can be overridden with the
- * plugin property {@code datasource.j2534library} or from the plugin menu.
+ * Polls OBD PID 0x24 from the gauge's emulated ECU (0x7E6 -> 0x7EE) on the
+ * vehicle CAN bus through a J2534 device. On Windows the J2534 library is
+ * discovered from the PassThruSupport.04.04 registry via
+ * {@link J2534LibraryLocator}; it can be overridden with the plugin property
+ * {@code datasource.j2534library} or from the plugin menu.
  */
 public final class AemCanDataSource implements ExternalDataSource {
     private static final Logger LOGGER = getLogger(AemCanDataSource.class);
@@ -74,9 +76,6 @@ public final class AemCanDataSource implements ExternalDataSource {
                 new AemCanDataItem(Channel.LAMBDA,
                         LAMBDA, AFR_147, AFR_90, AFR_146,
                         AFR_64, AFR_155, AFR_172, AFR_34),
-                new AemCanDataItem(Channel.OXYGEN, AemCanConversions.OXYGEN),
-                new AemCanDataItem(Channel.SYSTEM_VOLTS, AemCanConversions.VOLTS),
-                new AemCanDataItem(Channel.HEATER_VOLTS, AemCanConversions.VOLTS),
                 new AemCanDataItem(Channel.SENSOR_STATE, AemCanConversions.STATE),
                 new AemCanDataItem(Channel.STATE_FLAGS, AemCanConversions.FLAGS));
     }
@@ -86,11 +85,11 @@ public final class AemCanDataSource implements ExternalDataSource {
     }
 
     public String getName() {
-        return "AEM UEGO Wideband [CAN / J2534]";
+        return "AEM UEGO Wideband [OBD CAN / J2534]";
     }
 
     public String getVersion() {
-        return "1.0.1";
+        return "2.0.0";
     }
 
     public List<? extends ExternalDataItem> getDataItems() {
